@@ -165,15 +165,92 @@ curl -X POST http://localhost:4000/api/bookings \
 
 ---
 
+## Database Schema & Invariants
+
+Both `SqliteBookingStore` and `PostgresBookingStore` enforce the exact same relational schema and database-level safety invariants so overselling and duplicate booking creation are impossible even at the storage layer:
+
+```mermaid
+erDiagram
+    TICKET_TIERS ||--o{ BOOKING_ITEMS : "referenced by"
+    BOOKINGS ||--|{ BOOKING_ITEMS : "contains"
+
+    TICKET_TIERS {
+        text id PK "VIP | FRONT_ROW | GA"
+        text name
+        text description
+        int price_cents "CHECK (price_cents > 0)"
+        int total_quantity "CHECK (total_quantity >= 0)"
+        int available_quantity "CHECK (0 <= available <= total)"
+        timestamp updated_at
+    }
+
+    BOOKINGS {
+        text id PK "BK-XXXXXXXXXX"
+        text idempotency_key UK "UNIQUE retry guard"
+        text request_hash "SHA-256 payload fingerprint"
+        text user_name
+        text user_country
+        text status "PENDING | CONFIRMED | FAILED | EXPIRED"
+        text currency "USD"
+        int total_cents "Integer cents (no float bugs)"
+        text payment_reference "Nullable PAY-..."
+        text failure_reason "Nullable"
+        timestamp created_at
+        timestamp updated_at
+        timestamp expires_at "Indexed with status for hold reaper"
+    }
+
+    BOOKING_ITEMS {
+        int id PK
+        text booking_id FK "ON DELETE CASCADE"
+        text tier_id FK
+        int quantity "CHECK (quantity > 0)"
+        int unit_price_cents "Snapshot of tier price at purchase"
+    }
+```
+
+### Booking State Lifecycle
+
+Every booking follows a strict state machine so reserved tickets can never leak or be double-confirmed:
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING : Phase 1 Atomic Reserve (available -= qty, 5m TTL)
+    PENDING --> CONFIRMED : Phase 3 Payment Succeeded
+    PENDING --> FAILED : Phase 3 Payment Failed (atomic rollback, available += qty)
+    PENDING --> EXPIRED : Hold TTL Elapsed (reaper restores available += qty)
+    CONFIRMED --> [*]
+    FAILED --> [*]
+    EXPIRED --> [*]
+```
+
+---
+
 ## Consistency & Concurrency: How Double-Booking Is Prevented
 
-### Why a Naive Implementation Fails
-A common mistake in ticket booking systems is **check-then-act around an async payment call**:
+### Why a Naive Implementation Fails (TOCTOU Race Condition)
 
-```text
-Request A: SELECT available_quantity (sees 1) ──► await chargePayment() (150ms) ──► UPDATE qty = qty - 1
-Request B:             SELECT available_quantity (ALSO sees 1!) ──► await chargePayment() ──► UPDATE qty = qty - 1
-Result: BOTH succeed -> DOUBLE BOOKING! (available_quantity becomes -1)
+When two buyers click **Book** at the same millisecond for the last remaining VIP ticket, a naive check-then-act flow yields control during `await payment()` and double-books:
+
+```mermaid
+sequenceDiagram
+    participant A as Buyer A (Japan)
+    participant B as Buyer B (Brazil)
+    participant API as Naive API
+    participant DB as Database (VIP = 1)
+
+    A->>API: Book 1 VIP
+    API->>DB: SELECT available_quantity
+    DB-->>API: Returns 1
+    Note over API: Awaits payment (150ms)...
+
+    B->>API: Book 1 VIP (arrives 10ms later)
+    API->>DB: SELECT available_quantity
+    DB-->>API: STILL returns 1!
+    Note over API: Both proceed to charge & decrement!
+
+    API->>DB: UPDATE qty = qty - 1 (for A) -> 0
+    API->>DB: UPDATE qty = qty - 1 (for B) -> -1 (DOUBLE BOOKED!)
 ```
 
 ### Our Solution: 3-Phase Atomic Reserve → Async Pay → Confirm / Release
@@ -184,6 +261,7 @@ sequenceDiagram
     participant API as Node.js API
     participant DB as Transactional DB (SQLite / Postgres)
     participant Pay as Payment Gateway
+    participant SSE as Live SSE Subscribers
 
     Client->>API: POST /api/bookings (Idempotency-Key)
     rect rgb(235, 248, 255)
@@ -191,10 +269,11 @@ sequenceDiagram
         API->>DB: BEGIN (IMMEDIATE in SQLite / row locks in Postgres)
         API->>DB: Release expired PENDING holds (FOR UPDATE SKIP LOCKED in Postgres)
         API->>DB: Check Idempotency-Key (replay / block in-flight / reject mismatch)
-        API->>DB: UPDATE ticket_tiers SET available_quantity = available_quantity - qty<br/>WHERE id = ? AND available_quantity >= ? (canonical tier order)
+        API->>DB: UPDATE ticket_tiers SET available_quantity = available_quantity - qty WHERE id = ? AND available_quantity >= ?
         API->>DB: INSERT bookings (status = 'PENDING', expires_at = now + 5m)
         API->>DB: COMMIT (lock released!)
     end
+    API-->>SSE: Broadcast updated catalog snapshot
 
     Note over API,Pay: Phase 2 — Async Payment (NO DB lock held)
     API->>Pay: charge(amountCents, USD)
@@ -202,10 +281,11 @@ sequenceDiagram
     rect rgb(236, 253, 245)
         Note over API,DB: Phase 3 — Atomic Confirm or Compensate (< 5ms)
         alt Payment Succeeded
-            API->>DB: BEGIN → UPDATE bookings SET status = 'CONFIRMED' → COMMIT
+            API->>DB: BEGIN -> UPDATE bookings SET status = 'CONFIRMED' -> COMMIT
             API-->>Client: 201 Created (Confirmed Receipt)
         else Payment Failed / Error
-            API->>DB: BEGIN → UPDATE bookings SET status = 'FAILED'<br/>AND restore available_quantity = available_quantity + qty → COMMIT
+            API->>DB: BEGIN -> UPDATE bookings SET status = 'FAILED' + restore available_quantity -> COMMIT
+            API-->>SSE: Broadcast restored inventory
             API-->>Client: 402 Payment Required (Tickets Released)
         end
     end
@@ -245,47 +325,113 @@ sequenceDiagram
 
 > Locally the app runs as a single Node + SQLite (or Docker + PostgreSQL) stack; below is the production architecture designed to meet the stated targets.
 
-### High-Level Production Architecture
+### 1. Global CDN & Read/Write Separation (1M DAU / 50k Concurrent Users / Global Buyers)
+
+Ticketing traffic is **95%+ read-heavy** (fans refreshing availability) with short, intense write bursts. Separating reads from writes at the global edge keeps static UI and catalog views fast anywhere on Earth while guaranteeing strict linearizable consistency on booking writes:
 
 ```mermaid
 flowchart LR
-    Users["Global Users (1M DAU / 50k Peak)"] --> Edge["Global Anycast CDN + WAF + Edge Rate Limiter / Waiting Room"]
-    Edge -->|Static React SPA| CDN["Edge Asset Cache"]
-    Edge -->|GET /api/tickets + SSE| ReadRegion["Regional API Clusters (Multi-Region)"]
-    ReadRegion --> RedisRead["Regional Redis Cache + Pub/Sub (1-2s TTL)"]
-    RedisRead -->|Cache Miss| PGReplica["Regional Postgres Read Replicas"]
+    subgraph GlobalUsers["Global Buyers (1M DAU / 50k Peak Concurrent)"]
+        US["Buyers — Americas"]
+        EU["Buyers — Europe / Africa"]
+        AP["Buyers — Asia-Pacific"]
+    end
 
-    Edge -->|POST /api/bookings<br/>Private Backbone| HomeRegion["Event Home Region (Active-Active Multi-AZ)"]
-    HomeRegion --> PgBouncer["PgBouncer Connection Pool"]
-    PgBouncer --> PGPrimary["PostgreSQL Primary (Sync Standby in AZ-2/AZ-3)"]
-    HomeRegion --> Pay["Payment Provider (Stripe/Adyen) + Circuit Breaker"]
-    HomeRegion --> Queue["Kafka / SQS (Async Emails, Receipts, Analytics)"]
-    Reaper["Hold-Expiration Workers (SKIP LOCKED)"] --> PGPrimary
+    US & EU & AP --> Edge["Global Anycast CDN + WAF + Edge Rate Limiter / Waiting Room"]
+
+    Edge -->|"Static React SPA (< 30ms)"| CDN["Edge PoP Asset Cache"]
+
+    subgraph ReadPath["Read Path — Local to Each Region (95%+ of Traffic)"]
+        Edge -->|"GET /api/tickets & SSE"| RegAPI["Nearest Regional API Cluster"]
+        RegAPI --> RegRedis["Regional Redis Cache (1-2s TTL) + Pub/Sub"]
+        RegRedis -->|"Cache Miss"| RegReplica["Regional Postgres Read Replica"]
+    end
+
+    subgraph WritePath["Write Path — Event Home Region (Strong Consistency)"]
+        Edge -->|"POST /api/bookings (Private Cloud Backbone)"| HomeAPI["Home Region API Pods (Multi-AZ)"]
+        HomeAPI --> PgBouncer["PgBouncer Pool (Transaction Mode)"]
+        PgBouncer --> PrimaryDB["PostgreSQL Primary"]
+        HomeAPI --> Payment["Stripe / Adyen (Circuit Breaker)"]
+        PrimaryDB -.->|"Async Replication + CDC"| RegReplica
+        HomeAPI -->|"Transactional Outbox"| Queue["Kafka / SQS (Emails, PDFs, Analytics)"]
+    end
 ```
 
-### 1. Availability Target: Four Nines (`99.99%` ≤ 52.6 min downtime/year)
-- **Eliminate Single Points of Failure (Multi-AZ Active-Active)**:
-  - Stateless Node.js API containers run across **≥ 3 Availability Zones** behind a regional load balancer with readiness probes (`/api/health`) and graceful shutdown (`SIGTERM`).
-  - **PostgreSQL HA**: Primary instance with a **synchronous standby** in a second AZ (`RPO = 0`, automated failover `< 30s`) plus an asynchronous replica in a third AZ and continuous WAL archiving to durable object storage.
-- **Multi-Region Failover**:
-  - Global Load Balancer / Anycast DNS monitors regional health and automatically fails traffic over to a warm secondary region if an entire region degrades.
-- **Resilience & Blast-Radius Control**:
-  - Circuit breakers & strict timeouts around external payment gateways.
-  - Zero-downtime rolling / blue-green deployments with backward-compatible expand-contract DB migrations.
-  - Synthetic canary bookings + SLO burn-rate alerts using the structured latency logs and `X-Request-Id` traces.
+- **Why CDN + Regional Reads?** Static React/CSS/JS bundles are cached at edge PoPs worldwide (`< 30ms`). `GET /api/tickets` hits nearest regional Redis (1–2s TTL) backed by Postgres Read Replicas, and SSE updates fan out across regional pods via **Redis Pub/Sub** — so 50,000 concurrent browsers never touch the primary write database.
+- **Why Single-Leader Home Region for Writes?** Concerts have a single physical venue and bounded inventory. Partitioning by `event_id` and routing checkout writes over private cloud backbone (AWS Global Accelerator / Google Cloud Global LB) to the event's home region avoids slow, fragile cross-region two-phase commits while guaranteeing strict zero double-booking.
+- **Global Formatting**: All money is stored as integer **USD cents** (`currency: 'USD'`) and event times in **UTC ISO-8601**, rendered in each buyer's local timezone in the browser.
 
-### 2. Scale Target: `1,000,000 DAU` & Peak `50,000 Concurrent Users`
-Ticketing traffic is **extremely read-heavy and bursty** (95%+ reads during a concert drop, followed by short write spikes):
-- **Absorbing Read Traffic (95%+ of 50k concurrent users)**:
-  - Frontend assets served from global CDN edge.
-  - `GET /api/tickets` served from **regional Redis caches** (short 1–2s TTL or event-driven invalidation) with **PostgreSQL Read Replicas** behind them; SSE fan-out across regional API pods powered by **Redis Pub/Sub**. 50,000 concurrent browsers never touch the primary write database.
-- **Handling Write Spikes Without Collapsing the Database**:
-  - **Edge Queue / Virtual Waiting Room**: Admits buyers to checkout at a controlled token-bucket rate during viral drops.
-  - **Connection Pooling (`PgBouncer` in transaction mode)**: Multiplexes tens of thousands of client connections onto ~100–200 active Postgres connections.
-  - **Eliminating Hot-Row Contention (Counter Sharding)**: Under 50k concurrent writes for `GA`, updating 1 single `ticket_tiers` row serializes writes on one row lock. At scale, split `GA` inventory into **N buckets** (e.g., 16 rows: `GA_0`..`GA_15`, each holding 1/16th of tickets). Checkout targets a random bucket (`WHERE available_quantity >= qty`) and falls back to another bucket if empty — multiplying write throughput by **16×** with strict ACID safety.
-  - **Async Non-Critical Side Effects**: Confirmation emails, QR ticket PDFs, and analytics are published via a **Transactional Outbox → Kafka/SQS** so checkout never waits on downstream services.
+### 2. Eliminating Hot-Row Contention at 50k Peak Writes (Counter Sharding)
 
-### 3. Performance Target: Booking Request `p95 < 500ms`
+Under a flash sale where thousands of users buy `General Admission (GA)` simultaneously, updating a single `ticket_tiers` row forces PostgreSQL to serialize every write on one row lock. Splitting high-volume tier inventory into **N shards/buckets** multiplies write throughput while keeping full ACID guarantees:
+
+```mermaid
+flowchart LR
+    Buyers["50,000 Peak Buyers (POST /api/bookings for GA)"] --> WaitingRoom["Edge Waiting Room / Token-Bucket Rate Limiter"]
+    WaitingRoom --> Router["Checkout Service (Picks Random Bucket)"]
+    Router --> B0["Bucket GA_0 (1000 seats)"]
+    Router --> B1["Bucket GA_1 (1000 seats)"]
+    Router --> B2["Bucket GA_2 (1000 seats)"]
+    Router --> B15["Bucket GA_15 (1000 seats)"]
+    B0 & B1 & B2 & B15 -->|"Fallback to next non-empty bucket if 0 rows updated"| Result["16x Write Throughput + Strict ACID (0 Overselling)"]
+```
+
+### 3. High Availability Architecture: Four Nines (`99.99%` ≤ 52.6 min downtime/year)
+
+Achieving `99.99%` requires eliminating every single point of failure across compute, database, and external dependencies:
+
+```mermaid
+flowchart TB
+    DNS["Global Anycast DNS / Load Balancer (Health Checks on /api/health)"]
+
+    subgraph Region1["Primary Region (Active-Active Multi-AZ)"]
+        LB["Regional L7 Load Balancer"]
+        subgraph AZ1["Availability Zone 1"]
+            API1["Stateless API Pods"]
+            PGPrimary["PostgreSQL Primary (Read/Write)"]
+        end
+        subgraph AZ2["Availability Zone 2"]
+            API2["Stateless API Pods"]
+            PGSync["PostgreSQL Synchronous Standby (RPO = 0, Failover < 30s)"]
+        end
+        subgraph AZ3["Availability Zone 3"]
+            API3["Stateless API Pods"]
+            PGAsync["PostgreSQL Read Replica"]
+            Reaper["Hold-Reaper Workers (FOR UPDATE SKIP LOCKED)"]
+        end
+        LB --> API1 & API2 & API3
+        API1 & API2 & API3 --> PGPrimary
+        PGPrimary -->|"Synchronous Replication"| PGSync
+        PGPrimary -->|"Async Replication"| PGAsync
+        Reaper --> PGPrimary
+    end
+
+    subgraph Region2["Secondary Region (Warm Failover)"]
+        DRAPI["Standby API Cluster"]
+        DRDB["Cross-Region Async Replica (Promotable)"]
+        WAL["Continuous WAL Archive (Object Storage)"]
+    end
+
+    DNS -->|"Primary Traffic"| LB
+    DNS -.->|"Automatic Failover on Region Outage"| DRAPI
+    PGPrimary -.->|"Async Cross-Region Stream"| DRDB
+    PGPrimary -.->|"PITR Backup"| WAL
+```
+
+- **Multi-AZ Active-Active Compute**: Stateless Node.js pods run across ≥ 3 AZs with `/api/health` readiness probes, auto-scaling, and graceful `SIGTERM` draining.
+- **Zero-Data-Loss Database Failover**: Synchronous standby in AZ-2 guarantees `RPO = 0` with automatic failover in `< 30s`, backed by continuous WAL archiving for point-in-time recovery.
+- **Resilience & Blast-Radius Control**: Circuit breakers & strict timeouts around payment providers, zero-downtime rolling deploys (expand-contract migrations), synthetic canary bookings, and SLO burn-rate alerts powered by `X-Request-Id` structured latency logs.
+
+### 4. Performance Budget: Booking Request `p95 < 500ms`
+
+```mermaid
+flowchart LR
+    T1["1. Edge TLS + Backbone (40-80ms)"] --> T2["2. Validation + Idempotency (5-15ms)"]
+    T2 --> T3["3. Phase 1 DB Reserve (10-25ms)"]
+    T3 --> T4["4. Payment Auth (150-280ms or decoupled)"]
+    T4 --> T5["5. Phase 3 Confirm + Outbox (10-20ms)"]
+```
+
 | Step | Target Latency (p95) | How We Keep It Fast |
 | :--- | :--- | :--- |
 | Global Edge TLS + Routing over Cloud Backbone | `40 – 80 ms` | Terminate TLS at nearest Edge PoP; route to home region over persistent HTTP/2 keep-alive connections |
@@ -294,8 +440,3 @@ Ticketing traffic is **extremely read-heavy and bursty** (95%+ reads during a co
 | Payment Processing | `150 – 280 ms` *(or decoupled)* | **Key production pattern**: Split checkout into **Two-Step Reserve & Pay**: `POST /api/holds` reserves tickets in **`< 120ms p95`**, then the browser pays Stripe/Adyen directly and an async webhook confirms the booking. Even with synchronous payment capture, total p95 stays `< 450ms`. |
 | Phase 3 Confirm Update + Response | `10 – 20 ms` | Single primary-key `UPDATE` + outbox insert |
 | **Total Booking Request p95** | **`< 150 ms` (2-step) / `< 420 ms` (sync)** | Comfortably under the **500 ms** p95 SLA |
-
-### 4. Supporting Global Users (Consistency vs. Latency)
-- **Single-Leader Home Region per Event**: Concerts have a single physical venue and bounded inventory. Rather than slow cross-region distributed two-phase commits, each event is owned by a single **Home Region** database cluster (partitioned by `event_id`).
-- Global users get **fast local reads** (CDN + regional Redis replicas) and **strongly consistent writes** routed over private cloud backbone (AWS Global Accelerator / Google Cloud Global LB) to the event's home region.
-- All prices are stored as integer **USD cents** (`currency: 'USD'`) and event timestamps are stored in **UTC ISO-8601**, formatted into each buyer's local timezone in the browser.
