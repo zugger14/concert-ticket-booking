@@ -2,36 +2,62 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import { createApp } from './app.js';
 import { BookingService } from './bookingService.js';
-import { createDatabase } from './db.js';
-import { SimulatedPaymentGateway, type PaymentGateway, type PaymentRequest, type PaymentResult } from './payment.js';
-import type { DatabaseSync } from 'node:sqlite';
+import { InventoryEventBus } from './events.js';
+import {
+  SimulatedPaymentGateway,
+  type PaymentGateway,
+  type PaymentRequest,
+  type PaymentResult,
+} from './payment.js';
+import { SqliteBookingStore } from './stores/sqliteStore.js';
 
 /**
- * Helper to spin up an isolated in-memory SQLite database + Express app per test.
+ * Helper to spin up an isolated in-memory SQLite store + Express app per test.
  */
-function createTestContext(options?: {
+async function createTestContext(options?: {
   paymentGateway?: PaymentGateway;
   holdTtlMs?: number;
 }) {
-  const db = createDatabase(':memory:');
+  const store = new SqliteBookingStore(':memory:');
+  await store.init();
+  const eventBus = new InventoryEventBus();
   const gateway = options?.paymentGateway ?? new SimulatedPaymentGateway(25, 45);
-  const service = new BookingService(db, gateway, {
+  const service = new BookingService(store, gateway, {
     holdTtlMs: options?.holdTtlMs ?? 60_000,
+    eventBus,
   });
-  const app = createApp(service);
-  return { db, service, app };
+  const app = createApp(service, eventBus);
+  return { store, eventBus, service, app };
 }
 
 describe('Concert Ticket Booking API', () => {
-  let db: DatabaseSync;
+  let store: SqliteBookingStore;
+  let eventBus: InventoryEventBus;
   let service: BookingService;
   let app: ReturnType<typeof createApp>;
 
-  beforeEach(() => {
-    const ctx = createTestContext();
-    db = ctx.db;
+  beforeEach(async () => {
+    const ctx = await createTestContext();
+    store = ctx.store;
+    eventBus = ctx.eventBus;
     service = ctx.service;
     app = ctx.app;
+  });
+
+  it('returns health status, storage engine, and X-Request-Id observability header', async () => {
+    const res = await request(app)
+      .get('/api/health')
+      .set('X-Request-Id', 'trace-abc-123')
+      .expect(200);
+
+    expect(res.headers['x-request-id']).toBe('trace-abc-123');
+    expect(res.body.status).toBe('ok');
+    expect(res.body.engine).toBe('sqlite');
+    expect(res.body.totalAvailableTickets).toBe(220);
+
+    // Auto-generates X-Request-Id if omitted
+    const autoRes = await request(app).get('/api/health').expect(200);
+    expect(autoRes.headers['x-request-id']).toBeTruthy();
   });
 
   it('returns the catalog with VIP ($100), Front Row ($50), and GA ($10) tiers in USD', async () => {
@@ -47,7 +73,12 @@ describe('Concert Ticket Booking API', () => {
     expect(res.body.summary.totalAvailable).toBe(220);
   });
 
-  it('books multiple tiers in one atomic order and calculates exact USD totals', async () => {
+  it('books multiple tiers in one atomic order and publishes live SSE catalog updates', async () => {
+    const receivedSnapshots: number[] = [];
+    const unsubscribe = eventBus.subscribe((catalog) => {
+      receivedSnapshots.push(catalog.summary.totalAvailable);
+    });
+
     const res = await request(app)
       .post('/api/bookings')
       .set('Idempotency-Key', 'order-multi-1')
@@ -63,11 +94,17 @@ describe('Concert Ticket Booking API', () => {
       })
       .expect(201);
 
+    unsubscribe();
+
     expect(res.body.booking.status).toBe('CONFIRMED');
     expect(res.body.booking.totalUsd).toBe(280);
     expect(res.body.booking.currency).toBe('USD');
     expect(res.body.booking.userCountry).toBe('Japan');
     expect(res.body.booking.paymentReference).toMatch(/^PAY-/);
+
+    // Live pub/sub event bus should have broadcast the updated availability (220 - 6 = 214)
+    expect(receivedSnapshots.length).toBeGreaterThanOrEqual(1);
+    expect(receivedSnapshots[receivedSnapshots.length - 1]).toBe(214);
 
     // Verify inventory decremented accurately
     const catalog = await request(app).get('/api/tickets').expect(200);
@@ -78,13 +115,11 @@ describe('Concert Ticket Booking API', () => {
   });
 
   it('PREVENTS DOUBLE-BOOKING when 20 concurrent users race for the last 1 VIP ticket', async () => {
-    // Configure only 1 VIP ticket left
     await request(app)
       .post('/api/demo/reset')
       .send({ capacities: { VIP: 1, FRONT_ROW: 10, GA: 10 } })
       .expect(200);
 
-    // Fire 20 simultaneous HTTP requests from global users
     const countries = ['USA', 'India', 'Germany', 'Brazil', 'Japan', 'UK', 'Nigeria', 'Australia'];
     const requests = Array.from({ length: 20 }, (_, i) =>
       request(app)
@@ -103,14 +138,12 @@ describe('Concert Ticket Booking API', () => {
     const succeeded = responses.filter((r) => r.status === 201);
     const rejected = responses.filter((r) => r.status === 409);
 
-    // Exactly 1 buyer wins the last ticket; 19 get 409 Conflict
     expect(succeeded).toHaveLength(1);
     expect(rejected).toHaveLength(19);
     for (const fail of rejected) {
       expect(fail.body.error.code).toBe('INSUFFICIENT_INVENTORY');
     }
 
-    // Inventory must be exactly 0 (never negative)
     const catalog = await request(app).get('/api/tickets').expect(200);
     const vip = catalog.body.tiers.find((t: { id: string }) => t.id === 'VIP');
     expect(vip.availableQuantity).toBe(0);
@@ -140,7 +173,6 @@ describe('Concert Ticket Booking API', () => {
     const succeeded = responses.filter((r) => r.status === 201);
     const rejected = responses.filter((r) => r.status === 409);
 
-    // 5 tickets available / 2 per request => at most 2 winners (4 sold, 1 remaining)
     expect(succeeded).toHaveLength(2);
     expect(rejected).toHaveLength(23);
 
@@ -155,7 +187,6 @@ describe('Concert Ticket Booking API', () => {
       .send({ capacities: { VIP: 5, FRONT_ROW: 5, GA: 1 } })
       .expect(200);
 
-    // VIP has enough (2 <= 5), but GA does not (3 > 1)
     const res = await request(app)
       .post('/api/bookings')
       .set('Idempotency-Key', 'atomic-rollback-1')
@@ -172,7 +203,6 @@ describe('Concert Ticket Booking API', () => {
 
     expect(res.body.error.code).toBe('INSUFFICIENT_INVENTORY');
 
-    // VIP must remain untouched at 5 (all-or-nothing)
     const catalog = await request(app).get('/api/tickets').expect(200);
     const vip = catalog.body.tiers.find((t: { id: string }) => t.id === 'VIP');
     const ga = catalog.body.tiers.find((t: { id: string }) => t.id === 'GA');
@@ -186,7 +216,6 @@ describe('Concert Ticket Booking API', () => {
       .send({ capacities: { VIP: 1, FRONT_ROW: 5, GA: 10 } })
       .expect(200);
 
-    // Payment fails -> 402 and booking marked FAILED
     const failedRes = await request(app)
       .post('/api/bookings')
       .set('Idempotency-Key', 'pay-fail-1')
@@ -201,7 +230,6 @@ describe('Concert Ticket Booking API', () => {
     expect(failedRes.body.booking.status).toBe('FAILED');
     expect(failedRes.body.booking.failureReason).toContain('declined');
 
-    // Ticket must be available again so the next buyer can book it!
     const retryBuyerRes = await request(app)
       .post('/api/bookings')
       .set('Idempotency-Key', 'pay-succeed-after-fail')
@@ -224,17 +252,14 @@ describe('Concert Ticket Booking API', () => {
       paymentMode: 'success',
     };
 
-    // 1. Two concurrent clicks with the EXACT same Idempotency-Key
     const [first, second] = await Promise.all([
       request(app).post('/api/bookings').set('Idempotency-Key', 'idem-double-click').send(payload),
       request(app).post('/api/bookings').set('Idempotency-Key', 'idem-double-click').send(payload),
     ]);
 
     const statuses = [first.status, second.status].sort();
-    // One completes (201) while the overlapping duplicate is rejected with 409 BOOKING_IN_PROGRESS
     expect(statuses).toEqual([201, 409]);
 
-    // 2. Retrying AFTER completion returns 200 with the exact same booking (no extra tickets deducted)
     const replay = await request(app)
       .post('/api/bookings')
       .set('Idempotency-Key', 'idem-double-click')
@@ -245,12 +270,10 @@ describe('Concert Ticket Booking API', () => {
     expect(replay.body.booking.id).toBe(createdBooking.id);
     expect(replay.body.booking.idempotentReplay).toBe(true);
 
-    // Inventory should only have decreased by 2 (NOT 4 or 6)
     const catalog = await request(app).get('/api/tickets').expect(200);
     const vip = catalog.body.tiers.find((t: { id: string }) => t.id === 'VIP');
     expect(vip.availableQuantity).toBe(18);
 
-    // 3. Reusing the same Idempotency-Key with a DIFFERENT payload returns 422
     const tampered = await request(app)
       .post('/api/bookings')
       .set('Idempotency-Key', 'idem-double-click')
@@ -261,26 +284,28 @@ describe('Concert Ticket Booking API', () => {
   });
 
   it('reclaims inventory from abandoned PENDING holds once expires_at elapses', async () => {
-    // Simulate a server crash where a PENDING booking was created in the past and never finalized
     const pastIso = new Date(Date.now() - 10_000).toISOString();
-    db.prepare(`UPDATE ticket_tiers SET available_quantity = 19 WHERE id = 'VIP'`).run();
-    db.prepare(
-      `INSERT INTO bookings (
-        id, idempotency_key, request_hash, user_name, user_country,
-        status, currency, total_cents, created_at, updated_at, expires_at
-      ) VALUES ('BK-CRASHED', 'crashed-key', 'hash', 'Ghost User', 'USA', 'PENDING', 'USD', 10000, ?, ?, ?)`
-    ).run(pastIso, pastIso, pastIso);
-    db.prepare(
-      `INSERT INTO booking_items (booking_id, tier_id, quantity, unit_price_cents)
-       VALUES ('BK-CRASHED', 'VIP', 1, 10000)`
-    ).run();
+    store.db.prepare(`UPDATE ticket_tiers SET available_quantity = 19 WHERE id = 'VIP'`).run();
+    store.db
+      .prepare(
+        `INSERT INTO bookings (
+          id, idempotency_key, request_hash, user_name, user_country,
+          status, currency, total_cents, created_at, updated_at, expires_at
+        ) VALUES ('BK-CRASHED', 'crashed-key', 'hash', 'Ghost User', 'USA', 'PENDING', 'USD', 10000, ?, ?, ?)`
+      )
+      .run(pastIso, pastIso, pastIso);
+    store.db
+      .prepare(
+        `INSERT INTO booking_items (booking_id, tier_id, quantity, unit_price_cents)
+         VALUES ('BK-CRASHED', 'VIP', 1, 10000)`
+      )
+      .run();
 
-    // Reading catalog automatically sweeps expired holds
     const catalog = await request(app).get('/api/tickets').expect(200);
     const vip = catalog.body.tiers.find((t: { id: string }) => t.id === 'VIP');
     expect(vip.availableQuantity).toBe(20);
 
-    const expiredBooking = service.getBookingById('BK-CRASHED');
+    const expiredBooking = await service.getBookingById('BK-CRASHED');
     expect(expiredBooking.status).toBe('EXPIRED');
   });
 
@@ -290,7 +315,7 @@ describe('Concert Ticket Booking API', () => {
         throw new Error('Upstream gateway 503');
       },
     };
-    const ctx = createTestContext({ paymentGateway: crashingGateway });
+    const ctx = await createTestContext({ paymentGateway: crashingGateway });
 
     const res = await request(ctx.app)
       .post('/api/bookings')

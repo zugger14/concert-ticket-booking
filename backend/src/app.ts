@@ -3,6 +3,8 @@ import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
 import type { BookingService } from './bookingService.js';
+import type { InventoryEventBus } from './events.js';
+import { observabilityMiddleware } from './middleware/observability.js';
 import { AppError, ValidationError } from './types.js';
 import { parseCreateBookingInput } from './validation.js';
 
@@ -22,38 +24,78 @@ const resetSchema = z
  * Builds the Express application cleanly separated from server startup (`index.ts`)
  * so integration & concurrency tests can run directly against `app` via Supertest.
  */
-export function createApp(bookingService: BookingService) {
+export function createApp(bookingService: BookingService, eventBus?: InventoryEventBus) {
   const app = express();
 
+  app.use(observabilityMiddleware);
   app.use(cors());
   app.use(express.json({ limit: '64kb' }));
 
   // Health endpoint for load balancers / readiness probes (key for 99.99% HA)
-  app.get('/api/health', (_req: Request, res: Response) => {
-    const catalog = bookingService.getCatalog();
-    res.json({
-      status: 'ok',
-      timestamp: new Date().toISOString(),
-      totalAvailableTickets: catalog.summary.totalAvailable,
-    });
+  app.get('/api/health', async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      const catalog = await bookingService.getCatalog();
+      res.json({
+        status: 'ok',
+        engine: bookingService.getStorageEngine(),
+        timestamp: new Date().toISOString(),
+        totalAvailableTickets: catalog.summary.totalAvailable,
+        activeSseSubscribers: eventBus?.listenerCount() ?? 0,
+      });
+    } catch (error) {
+      next(error);
+    }
   });
 
   // GET /api/tickets — View catalog, USD pricing, and live availability per tier
-  app.get('/api/tickets', (_req: Request, res: Response, next: NextFunction) => {
+  app.get('/api/tickets', async (_req: Request, res: Response, next: NextFunction) => {
     try {
-      const catalog = bookingService.getCatalog();
+      const catalog = await bookingService.getCatalog();
       res.json(catalog);
     } catch (error) {
       next(error);
     }
   });
 
+  // GET /api/tickets/stream — Real-time Server-Sent Events (SSE) stream of live inventory updates
+  app.get('/api/tickets/stream', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+
+      // Send immediate snapshot so newly opened tabs sync right away
+      const initialCatalog = await bookingService.getCatalog();
+      res.write(`event: catalog\ndata: ${JSON.stringify(initialCatalog)}\n\n`);
+
+      const unsubscribe = eventBus?.subscribe((catalog) => {
+        res.write(`event: catalog\ndata: ${JSON.stringify(catalog)}\n\n`);
+      });
+
+      // Periodic SSE comment heartbeat keeps connections alive through proxies/CDNs
+      const heartbeat = setInterval(() => {
+        res.write(': heartbeat\n\n');
+      }, 25_000);
+      heartbeat.unref();
+
+      req.on('close', () => {
+        clearInterval(heartbeat);
+        unsubscribe?.();
+        res.end();
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   // GET /api/bookings — View recent bookings
-  app.get('/api/bookings', (req: Request, res: Response, next: NextFunction) => {
+  app.get('/api/bookings', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const rawLimit = Number(req.query.limit ?? 50);
       const limit = Number.isFinite(rawLimit) ? rawLimit : 50;
-      const bookings = bookingService.listBookings(limit);
+      const bookings = await bookingService.listBookings(limit);
       res.json({ bookings });
     } catch (error) {
       next(error);
@@ -61,10 +103,10 @@ export function createApp(bookingService: BookingService) {
   });
 
   // GET /api/bookings/:id — Fetch a single booking receipt
-  app.get('/api/bookings/:id', (req: Request, res: Response, next: NextFunction) => {
+  app.get('/api/bookings/:id', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const id = String(req.params.id);
-      const booking = bookingService.getBookingById(id);
+      const booking = await bookingService.getBookingById(id);
       res.json({ booking });
     } catch (error) {
       next(error);
@@ -81,9 +123,6 @@ export function createApp(bookingService: BookingService) {
         throw new ValidationError('Idempotency-Key header must be 128 characters or fewer.');
       }
 
-      // If the client doesn't pass an Idempotency-Key, generate a unique one per request.
-      // Clients (like our React UI) SHOULD pass a deterministic UUID per checkout attempt
-      // so network retries or accidental double-clicks return the exact same booking.
       const idempotencyKey = headerKey || crypto.randomUUID();
       const booking = await bookingService.createBooking(input, idempotencyKey);
 
@@ -95,12 +134,11 @@ export function createApp(bookingService: BookingService) {
       }
 
       if (booking.status === 'FAILED') {
-        // 402 Payment Required signals payment decline while returning the FAILED receipt
-        // and confirming reserved tickets were safely released back to inventory.
         res.status(402).json({
           error: {
             code: 'PAYMENT_FAILED',
-            message: booking.failureReason ?? 'Payment failed. Reserved tickets have been released.',
+            message:
+              booking.failureReason ?? 'Payment failed. Reserved tickets have been released.',
           },
           booking,
         });
@@ -114,13 +152,13 @@ export function createApp(bookingService: BookingService) {
   });
 
   // POST /api/demo/reset — Reset ticket inventory for demos and race-condition testing
-  app.post('/api/demo/reset', (req: Request, res: Response, next: NextFunction) => {
+  app.post('/api/demo/reset', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = resetSchema.safeParse(req.body);
       if (!parsed.success) {
         throw new ValidationError('Invalid reset payload', parsed.error.flatten());
       }
-      const catalog = bookingService.resetDemoState(parsed.data?.capacities);
+      const catalog = await bookingService.resetDemoState(parsed.data?.capacities);
       res.json(catalog);
     } catch (error) {
       next(error);
@@ -140,8 +178,11 @@ export function createApp(bookingService: BookingService) {
       return;
     }
 
-    // Handle malformed JSON bodies from express.json()
-    if (err instanceof SyntaxError && 'status' in err && (err as { status?: number }).status === 400) {
+    if (
+      err instanceof SyntaxError &&
+      'status' in err &&
+      (err as { status?: number }).status === 400
+    ) {
       res.status(400).json({
         error: {
           code: 'INVALID_JSON',
