@@ -95,6 +95,31 @@ body {
   text-transform: uppercase;
   color: #93c5fd;
   font-weight: 600;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.live-pill {
+  font-size: 0.72rem;
+  letter-spacing: 0.03em;
+  padding: 0.12rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid;
+  text-transform: none;
+}
+
+.live-pill-on {
+  background: rgb(16 185 129 / 0.18);
+  color: #6ee7b7;
+  border-color: rgb(16 185 129 / 0.5);
+}
+
+.live-pill-off {
+  background: rgb(148 163 184 / 0.15);
+  color: #cbd5e1;
+  border-color: rgb(148 163 184 / 0.35);
 }
 
 .site-header h1 {

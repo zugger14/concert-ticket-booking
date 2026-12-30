@@ -8,6 +8,10 @@ import type {
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? '/api';
 
+export function getCatalogStreamUrl(): string {
+  return `${API_BASE}/tickets/stream`;
+}
+
 export async function fetchCatalog(): Promise<CatalogResponse> {
   const res = await fetch(`${API_BASE}/tickets`);
   if (!res.ok) {
