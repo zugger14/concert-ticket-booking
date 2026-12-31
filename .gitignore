@@ -11,6 +11,7 @@ coverage/
 .DS_Store
 **/.terraform/
 **/.terraform.lock.hcl
+*.tfplan
 *.tfstate
 *.tfstate.*
 crash.log

@@ -71,8 +71,18 @@ export class PostgresBookingStore implements BookingStore {
   private readonly pool: Pool;
 
   constructor(connectionString: string) {
+    // Strip sslmode query param when configuring pg TLS explicitly so AWS RDS
+    // connections work seamlessly over TLS without self-signed CA errors.
+    const requiresSsl =
+      /[?&]sslmode=(require|verify-ca|verify-full)/i.test(connectionString) ||
+      process.env.PGSSLMODE === 'require';
+    const normalizedUrl = requiresSsl
+      ? connectionString.replace(/([?&])sslmode=[^&]+&?/i, '$1').replace(/[?&]$/, '')
+      : connectionString;
+
     this.pool = new Pool({
-      connectionString,
+      connectionString: normalizedUrl,
+      ssl: requiresSsl ? { rejectUnauthorized: false } : undefined,
       max: Number(process.env.PG_POOL_MAX ?? 20),
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 5_000,
