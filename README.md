@@ -264,6 +264,31 @@ Achieving `99.99%` requires eliminating every single point of failure across com
 | Phase 3 Confirm Update + Response | `10 – 20 ms` | Single primary-key `UPDATE` + outbox insert |
 | **Total Booking Request p95** | **`< 150 ms` (2-step) / `< 420 ms` (sync)** | Comfortably under the **500 ms** p95 SLA |
 
+#### How to Measure Latencies (Local & Deployed AWS)
+- **End-to-End p50 / p95 / p99 Benchmark (200 Concurrent Requests):**
+  ```bash
+  npm run load-test                                              # Local server
+  API_URL=https://<your-cloudfront-domain> npm run load-test     # Deployed AWS stack
+  ```
+- **Server-Side API + DB Latency (Structured JSON CloudWatch Logs, excluding client RTT):**
+  ```bash
+  aws logs tail /ecs/concert-tickets-dev-backend --region us-east-1 --since 15m --format short
+  ```
+- **ALB p95 SLO Alarm Status (`TargetResponseTime` p95 > 0.5s):**
+  ```bash
+  aws cloudwatch describe-alarms \
+    --region us-east-1 \
+    --alarm-names concert-tickets-dev-api-p95-latency-high \
+    --query 'MetricAlarms[0].{State:StateValue,ThresholdSec:Threshold,Metric:MetricName,Stat:ExtendedStatistic}'
+  ```
+- **Single-Request Network Breakdown (`curl` DNS / TCP / TLS / TTFB / Total):**
+  ```bash
+  curl -s -o /dev/null \
+    -w "DNS: %{time_namelookup}s | TCP: %{time_connect}s | TLS: %{time_appconnect}s | TTFB: %{time_starttransfer}s | Total: %{time_total}s\n" \
+    https://<your-cloudfront-domain>/api/tickets
+  ```
+- **Browser DevTools:** Open **Network → Waterfall** while booking to inspect client-side TTFB alongside the `X-Request-Id` response header that correlates directly with CloudWatch logs.
+
 ---
 
 ## AWS Infrastructure as Code (Terraform)
@@ -288,6 +313,8 @@ terraform validate
 
 ### Deploy / Teardown (Requires Configured AWS Credentials)
 ```bash
+aws configure          # or: aws sso login --profile my-profile
+export AWS_PROFILE="default"
 cd infra/terraform
 terraform init
 
