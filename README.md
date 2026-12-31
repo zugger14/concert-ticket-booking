@@ -81,9 +81,10 @@ Max:               114.2 ms
 PASS: Zero double-bookings, zero 5xx errors, p95 < 500ms!
 ```
 
-You can also benchmark a live Docker/PostgreSQL instance directly:
+You can also benchmark a live Docker/PostgreSQL or deployed AWS instance directly (override parallel workers with `CONCURRENCY`, default `50`):
 ```bash
-API_URL=http://localhost:4000 npm run load-test
+API_URL=http://localhost:4000 CONCURRENCY=50 npm run load-test
+API_URL=https://<your-cloudfront-domain> CONCURRENCY=25 npm run load-test
 ```
 
 ---
@@ -267,8 +268,8 @@ Achieving `99.99%` requires eliminating every single point of failure across com
 #### How to Measure Latencies (Local & Deployed AWS)
 - **End-to-End p50 / p95 / p99 Benchmark (200 Concurrent Requests):**
   ```bash
-  npm run load-test                                              # Local server
-  API_URL=https://<your-cloudfront-domain> npm run load-test     # Deployed AWS stack
+  npm run load-test                                                             # Local server (default CONCURRENCY=50)
+  API_URL=https://<your-cloudfront-domain> CONCURRENCY=25 npm run load-test     # Deployed AWS stack (25 parallel workers)
   ```
 - **Server-Side API + DB Latency (Structured JSON CloudWatch Logs, excluding client RTT):**
   ```bash
