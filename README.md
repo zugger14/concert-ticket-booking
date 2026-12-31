@@ -92,8 +92,19 @@ API_URL=http://localhost:4000 npm run load-test
 
 ```text
 concert-ticket-booking/
-├── .github/workflows/ci.yml        # GitHub Actions CI: typecheck, tests, load-test, build
+├── .github/workflows/ci.yml        # GitHub Actions CI: typecheck, tests, load-test, build, terraform validate
 ├── docs/diagrams/                  # High-resolution architecture, DB, concurrency & HA diagrams
+├── infra/terraform/                # AWS Infrastructure as Code (CloudFront CDN, WAF, ECS, Multi-AZ RDS, Redis, SQS)
+│   ├── versions.tf                 # Terraform & dual AWS providers (primary region + us-east-1 for CloudFront WAF)
+│   ├── variables.tf                # Environment & capacity toggles
+│   ├── network.tf                  # 3-AZ VPC, public/private/data subnets, NAT, least-privilege Security Groups
+│   ├── database.tf                 # RDS PostgreSQL 16 (Multi-AZ), RDS Proxy, Read Replica, Secrets Manager
+│   ├── cache_and_queue.tf          # ElastiCache Redis (cache + SSE Pub/Sub) & SQS + DLQ
+│   ├── compute.tf                  # ECR, ALB (/api/health), ECS Fargate rolling service + Auto Scaling
+│   ├── cdn_frontend.tf             # Private S3 (OAC), CloudFront CDN (/ + /api/*), AWS WAFv2 rate limiting
+│   ├── observability.tf            # CloudWatch Logs + p95 < 500ms, 5xx, RDS CPU & DLQ SLO alarms
+│   ├── outputs.tf                  # CloudFront URL, ALB DNS, ECR URL, DB/Redis/SQS endpoints
+│   └── environments/               # dev.tfvars (low-cost) & prod.tfvars (full 99.99% HA)
 ├── docker-compose.yml              # One-command PostgreSQL 16 + Backend + Nginx Frontend stack
 ├── Dockerfile.backend              # Multi-stage Node 22 backend container
 ├── Dockerfile.frontend             # Multi-stage Vite build + Nginx SSE-ready reverse proxy
@@ -252,3 +263,45 @@ Achieving `99.99%` requires eliminating every single point of failure across com
 | Payment Processing | `150 – 280 ms` *(or decoupled)* | **Key production pattern**: Split checkout into **Two-Step Reserve & Pay**: `POST /api/holds` reserves tickets in **`< 120ms p95`**, then the browser pays Stripe/Adyen directly and an async webhook confirms the booking. Even with synchronous payment capture, total p95 stays `< 450ms`. |
 | Phase 3 Confirm Update + Response | `10 – 20 ms` | Single primary-key `UPDATE` + outbox insert |
 | **Total Booking Request p95** | **`< 150 ms` (2-step) / `< 420 ms` (sync)** | Comfortably under the **500 ms** p95 SLA |
+
+---
+
+## AWS Infrastructure as Code (Terraform)
+
+To bridge the production architecture above with real deployable cloud infrastructure, [`infra/terraform/`](infra/terraform/) defines the complete AWS stack in validated Terraform HCL with two environment profiles:
+
+| Layer | Terraform File | AWS Resources Provisioned |
+| :--- | :--- | :--- |
+| **Global Edge & Frontend** | `cdn_frontend.tf` | Private S3 bucket (Origin Access Control), global **CloudFront CDN** (`/` → S3 SPA, `/api/*` → ALB with caching disabled for bookings/SSE), **AWS WAFv2** IP rate-limiting & OWASP rules (`us-east-1` aliased provider) |
+| **Networking & Security** | `network.tf` | Multi-AZ VPC (3 tiers: public edge, private app, isolated private data), NAT Gateways, least-privilege Security Groups (`CloudFront → ALB → ECS → RDS Proxy → RDS / Redis`) |
+| **Stateless Compute** | `compute.tf` | ECR repository, Multi-AZ ALB (`/api/health` checks, 300s idle timeout for SSE), **ECS Fargate** rolling service (zero-downtime circuit breaker), CPU & ALB request-count Auto Scaling |
+| **Transactional Data** | `database.tf` | **RDS PostgreSQL 16** (Multi-AZ synchronous standby `RPO = 0` in `prod`), **RDS Proxy** connection pooling, optional Read Replica, AWS Secrets Manager (`DATABASE_URL` injected into ECS) |
+| **Caching & Async Queue** | `cache_and_queue.tf` | **ElastiCache Redis** (Multi-AZ catalog cache + SSE Pub/Sub fan-out in `prod`) and **SQS + Dead-Letter Queue** for async emails/PDFs |
+| **SLO Observability** | `observability.tf` | CloudWatch Logs + alarms enforcing **ALB p95 latency > 500ms**, **HTTP 5xx spikes**, **RDS CPU > 80%**, and **SQS DLQ > 0** |
+
+### Validate & Plan Locally (Free — No AWS Resources Created)
+```bash
+cd infra/terraform
+terraform init -backend=false
+terraform validate
+```
+
+### Deploy / Teardown (Requires Configured AWS Credentials)
+```bash
+cd infra/terraform
+terraform init
+
+# Preview low-cost demo environment (~2 AZs, single-AZ RDS)
+terraform plan -var-file=environments/dev.tfvars
+
+# Preview full 99.99% HA production environment (3 AZs, Multi-AZ RDS, RDS Proxy, Read Replica, Redis, WAF)
+terraform plan -var-file=environments/prod.tfvars
+
+# Apply (only when ready to provision real AWS resources)
+terraform apply -var-file=environments/dev.tfvars
+
+# Destroy everything cleanly after a demo to avoid ongoing AWS charges
+terraform destroy -var-file=environments/dev.tfvars
+```
+
+> **CI Verification:** Every push to `main` automatically runs `terraform fmt -check`, `terraform init -backend=false`, and `terraform validate` in GitHub Actions alongside the backend/frontend test suites and 200-request concurrency benchmark.
